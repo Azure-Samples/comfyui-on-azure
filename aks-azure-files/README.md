@@ -49,11 +49,18 @@ flowchart TB
         Media[("Share 2: comfyui-media (RWX Across All Pods)<br/>100+ GiB · Tuned IOPS & Low Latency<br/>input/ (uploads) · output/ (PNG/MP4) · user/ (workflows)<br/>Instant cross-node visibility · Survives pod kills")]
     end
 
-    Sync -. "Write-once (RW)<br/>atomic .tmp → mv" .-> Models
-    LB --> Pod1 & Pod2 & PodN
+    Sync -.->|"Write-once (RW)<br/>atomic .tmp -> mv"| Models
+    LB --> Pod1
+    LB --> Pod2
+    LB --> PodN
 
-    Models == "readOnly: true (ROX)<br/>Concurrent multi-GB .safetensors streaming" ==> Pod1 & Pod2 & PodN
-    Pod1 & Pod2 & PodN <== "ReadWriteMany (RWX)<br/>Pod 1 upload → Pod 2 render → Pod N /view" ==> Media
+    Models ==>|"ROX · readOnly: true<br/>multi-GB .safetensors"| Pod1
+    Models ==>|"ROX · readOnly: true<br/>multi-GB .safetensors"| Pod2
+    Models ==>|"ROX · readOnly: true<br/>multi-GB .safetensors"| PodN
+
+    Pod1 <-->|"RWX · /upload & /view"| Media
+    Pod2 <-->|"RWX · GPU img2img"| Media
+    PodN <-->|"RWX · shared gallery"| Media
 
     style Models fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#116329
     style Media fill:#ddf4ff,stroke:#0969da,stroke-width:2px,color:#0550ae
