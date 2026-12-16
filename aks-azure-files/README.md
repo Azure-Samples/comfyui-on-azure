@@ -72,7 +72,7 @@ flowchart TB
     style NVMeN fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
 ```
 
-### Plain-English Guide to the Access Modes Used Here
+### Guide to the Access Modes Used Here
 
 If you are new to Kubernetes storage, three terms come up often:
 
@@ -96,7 +96,7 @@ We tested this exact blueprint on **AKS v1.35.10** with **2x `Standard_NV36ads_A
 
 To keep every **cold** test honest and uncached, we explicitly flushed the Linux OS page cache (`echo 3 > /proc/sys/vm/drop_caches`) on the GPU nodes before each cold measurement.
 
-| Test Scenario (`1024x1024` Render on NVIDIA A10) | Azure Files SSD ROX (`1,000 MiB/s`) | Azure Managed Disk `P10` (`128 GiB`, RWO) | Per-Pod Download (`hf_xet`, `150 MiB/s`) | Plain-English Takeaway |
+| Test Scenario (`1024x1024` Render on NVIDIA A10) | Azure Files SSD ROX (`1,000 MiB/s`) | Azure Managed Disk `P10` (`128 GiB`, RWO) | Per-Pod Download (`hf_xet`, `150 MiB/s`) | Takeaway |
 | --- | --- | --- | --- | --- |
 | **Cold Flux.1-schnell FP8 (`17.24 GB`, 4 steps)** | **36.22 s** (`+29.97 s` model load) | 107.32 s (`+101.07 s` model load) | 136.42 s (`109.6 s` download + load) | **3.0x faster than Managed Disk `P10`** (saves **71.1 seconds** of idle GPU billing per cold start) and **3.8x faster than per-pod download**. |
 | **Cold SDXL 1.0 Base (`6.94 GB`, 20 steps)** | **25.83 s** (`+9.47 s` model load) | 57.30 s (`+40.94 s` model load) | 60.13 s (`42.8 s` download + load) | **2.2x faster end-to-end** (and **4.3x faster cold model load**) than Managed Disk `P10`. |
