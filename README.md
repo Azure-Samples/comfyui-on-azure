@@ -2,6 +2,8 @@
 
 This guide provides instructions on how to set up and run `Text to Image` and `Text to Video` generation using `ComfyUI` with an `Nvidia H100 GPU` on Azure.
 
+> **Looking for multi-replica Kubernetes (AKS) with shared model & media storage?** See [ks-azure-files/README.md](./aks-azure-files/README.md) for a multi-node AKS + **Azure Files SSD Provisioned v2 (NFS 4.1)** deployment using shared read-only models (xtra_model_paths.yaml) and a shared read-write media gallery.
+
 
 
 ## Steps to create the infrastructure
