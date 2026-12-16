@@ -1,0 +1,125 @@
+# Multi-Replica ComfyUI GPU Deployment on AKS with 4-Tier Azure Files Storage
+# Replace <acr-name> with your Azure Container Registry name.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: comfyui-workers
+  namespace: comfyui
+  labels:
+    app: comfyui
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: comfyui
+  template:
+    metadata:
+      labels:
+        app: comfyui
+    spec:
+      nodeSelector:
+        workload: comfyui-gpu
+      tolerations:
+        - key: sku
+          operator: Equal
+          value: gpu
+          effect: NoSchedule
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: comfyui
+      initContainers:
+        - name: prepare-dirs
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - mkdir -p /mnt/media/input /mnt/media/output /mnt/media/user /tmp/comfyui-local/temp /tmp/comfyui-local/previews
+          volumeMounts:
+            - name: comfyui-media
+              mountPath: /mnt/media
+            - name: comfyui-local
+              mountPath: /tmp/comfyui-local
+      containers:
+        - name: comfyui
+          image: <acr-name>.azurecr.io/comfyui:cuda128
+          args:
+            - "--listen"
+            - "0.0.0.0"
+            - "--port"
+            - "8188"
+            - "--disable-auto-launch"
+            - "--extra-model-paths-config"
+            - "/etc/comfyui/extra_model_paths.yaml"
+            - "--input-directory"
+            - "/mnt/media/input"
+            - "--output-directory"
+            - "/mnt/media/output"
+            - "--user-directory"
+            - "/mnt/media/user"
+            # Multi-replica guardrails: keep transient scratch, previews, and SQLite DB off shared NFS
+            - "--temp-directory"
+            - "/tmp/comfyui-local/temp"
+            - "--previews-directory"
+            - "/tmp/comfyui-local/previews"
+            - "--database-url"
+            - "sqlite:////tmp/comfyui-local/comfyui.db"
+            # Optional: --disable-mmap achieves identical cold-load latency over Azure Files NFS 4.1
+          ports:
+            - name: http
+              containerPort: 8188
+          readinessProbe:
+            httpGet:
+              path: /system_stats
+              port: 8188
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "4"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "48Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: comfyui-models
+              mountPath: /mnt/models
+              readOnly: true
+            - name: comfyui-media
+              mountPath: /mnt/media
+            - name: extra-model-paths
+              mountPath: /etc/comfyui/extra_model_paths.yaml
+              subPath: extra_model_paths.yaml
+              readOnly: true
+            - name: comfyui-local
+              mountPath: /tmp/comfyui-local
+      volumes:
+        - name: comfyui-models
+          persistentVolumeClaim:
+            claimName: comfyui-models
+            readOnly: true
+        - name: comfyui-media
+          persistentVolumeClaim:
+            claimName: comfyui-media
+        - name: extra-model-paths
+          configMap:
+            name: comfyui-extra-model-paths
+        - name: comfyui-local
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: comfyui
+  namespace: comfyui
+spec:
+  selector:
+    app: comfyui
+  ports:
+    - name: http
+      port: 8188
+      targetPort: 8188

@@ -1,0 +1,63 @@
+# One-time CPU Job that populates open-weight checkpoints once into Azure Files SSD (comfyui-models)
+# Uses HuggingFace hf_xet (~150 MiB/s) + atomic .tmp -> os.replace() rename so live ROX workers never see partial files.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: comfyui-model-sync
+  namespace: comfyui
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: model-sync
+          image: python:3.11-slim
+          command:
+            - python
+            - -u
+            - -c
+            - |
+              import os, shutil, subprocess, sys, time
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub[hf_xet]"])
+              from huggingface_hub import hf_hub_download
+
+              MODELS = [
+                  ("stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors", "/mnt/models/checkpoints"),
+                  ("Comfy-Org/flux1-schnell", "flux1-schnell-fp8.safetensors", "/mnt/models/checkpoints"),
+                  ("ByteDance/SDXL-Lightning", "sdxl_lightning_4step_lora.safetensors", "/mnt/models/loras"),
+              ]
+              for d in ("/mnt/models/checkpoints", "/mnt/models/loras", "/mnt/media/input", "/mnt/media/output", "/mnt/media/user"):
+                  os.makedirs(d, exist_ok=True)
+
+              for repo, fn, dest_dir in MODELS:
+                  dst = os.path.join(dest_dir, fn)
+                  if os.path.exists(dst):
+                      print(f"Already present: {dst}", flush=True)
+                      continue
+                  t0 = time.perf_counter()
+                  print(f"Downloading {repo}/{fn} via hf_xet...", flush=True)
+                  local = hf_hub_download(repo_id=repo, filename=fn, local_dir="/tmp/hf_dl")
+                  t1 = time.perf_counter()
+                  shutil.copyfile(local, dst + ".tmp")
+                  os.replace(dst + ".tmp", dst)
+                  os.remove(local)
+                  t2 = time.perf_counter()
+                  sz_gb = os.path.getsize(dst) / 1e9
+                  print(f"Synced {fn} ({sz_gb:.2f} GB) — dl={t1-t0:.1f}s, nfs_write={t2-t1:.1f}s", flush=True)
+          volumeMounts:
+            - name: models
+              mountPath: /mnt/models
+            - name: media
+              mountPath: /mnt/media
+            - name: tmpdl
+              mountPath: /tmp/hf_dl
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: comfyui-models
+        - name: media
+          persistentVolumeClaim:
+            claimName: comfyui-media
+        - name: tmpdl
+          emptyDir: {}
