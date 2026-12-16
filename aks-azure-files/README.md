@@ -10,6 +10,68 @@ Deploy **ComfyUI** across multiple NVIDIA GPU nodes on **Azure Kubernetes Servic
 
 ---
 
+## Architecture: Why Separate Shares & Storage Tiers Matter at Scale
+
+At studio or enterprise scale (**2 → 10 → 50+ GPU replicas**), ComfyUI generates three completely different I/O patterns. Placing everything on one disk or one undifferentiated share causes lock contention, wasted IOPS, or slow scale-out. This blueprint isolates each workload onto its ideal storage tier:
+
+```mermaid
+flowchart TB
+    subgraph Writers["Model Lifecycle (CPU — Zero GPU Spend)"]
+        Sync["One-Time / Scheduled Model Sync Job<br/>hf_xet Download + Atomic .tmp → mv"]
+    end
+
+    subgraph Clients["Creators, Studios & Production APIs"]
+        LB["AKS Service / Ingress Load Balancer<br/>POST /upload/image · POST /prompt · GET /view"]
+    end
+
+    subgraph AKS["AKS Multi-Node GPU Fleet (Autoscaling 2 .. N Replicas)"]
+        direction LR
+        subgraph Node1["GPU Node 1 (NVIDIA A10 / T4 / A100)"]
+            Pod1["ComfyUI Pod 1<br/>/mnt/models (RO)<br/>/mnt/media (RW)<br/>/tmp/local (NVMe)"]
+            NVMe1[("Pod-Local NVMe / emptyDir<br/>--temp-directory<br/>--previews-directory<br/>--database-url comfyui.db")]
+            Pod1 <--> NVMe1
+        end
+        subgraph Node2["GPU Node 2 (NVIDIA A10 / T4 / A100)"]
+            Pod2["ComfyUI Pod 2<br/>/mnt/models (RO)<br/>/mnt/media (RW)<br/>/tmp/local (NVMe)"]
+            NVMe2[("Pod-Local NVMe / emptyDir<br/>--temp-directory<br/>--previews-directory<br/>--database-url comfyui.db")]
+            Pod2 <--> NVMe2
+        end
+        subgraph NodeN["GPU Node N (Scale-Out Burst)"]
+            PodN["ComfyUI Pod N<br/>/mnt/models (RO)<br/>/mnt/media (RW)<br/>/tmp/local (NVMe)"]
+            NVMeN[("Pod-Local NVMe / emptyDir<br/>--temp-directory<br/>--previews-directory<br/>--database-url comfyui.db")]
+            PodN <--> NVMeN
+        end
+    end
+
+    subgraph Shares["Azure Files SSD Provisioned v2 (NFS 4.1 · Independently Tuned Shares)"]
+        direction LR
+        Models[("Share 1: comfyui-models (ROX on Workers)<br/>1,000+ GiB · High Bandwidth (1,000–5,000+ MiB/s)<br/>checkpoints/ · diffusion_models/ · loras/ · vae/ · clip/<br/>Populated ONCE · 0× per-pod duplication")]
+        Media[("Share 2: comfyui-media (RWX Across All Pods)<br/>100+ GiB · Tuned IOPS & Low Latency<br/>input/ (uploads) · output/ (PNG/MP4) · user/ (workflows)<br/>Instant cross-node visibility · Survives pod kills")]
+    end
+
+    Sync -. "Write-once (RW)<br/>atomic .tmp → mv" .-> Models
+    LB --> Pod1 & Pod2 & PodN
+
+    Models == "readOnly: true (ROX)<br/>Concurrent multi-GB .safetensors streaming" ==> Pod1 & Pod2 & PodN
+    Pod1 & Pod2 & PodN <== "ReadWriteMany (RWX)<br/>Pod 1 upload → Pod 2 render → Pod N /view" ==> Media
+
+    style Models fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#116329
+    style Media fill:#ddf4ff,stroke:#0969da,stroke-width:2px,color:#0550ae
+    style NVMe1 fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
+    style NVMe2 fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
+    style NVMeN fill:#fff8c5,stroke:#bf8700,stroke-width:1.5px,color:#7c5200
+```
+
+### How Each Storage Tier Behaves at Scale
+
+| Storage Tier | Backing & Access Mode | What Lives Here | Provisioned v2 Tuning Lever | Why Separating It Matters at Scale (10–50+ GPU Pods) |
+| --- | --- | --- | --- | --- |
+| **Share 1 · `comfyui-models`** | **Azure Files SSD v2 (NFS 4.1)**<br/>`readOnly: true` (**ROX**) on all workers; RW only on sync `Job` | `checkpoints/`, `diffusion_models/`, `loras/`, `vae/`, `text_encoders/`, `controlnet/`, `upscale_models/` (`extra_model_paths.yaml`) | **High Sequential Bandwidth** (`1,000` → `5,000+ MiB/s`) | **Zero duplication & linear scale-out:** Store a 200 GiB Flux/SDXL/LoRA library **once** instead of copying 200 GiB × 50 pods (`10 TiB` wasted). Scale bandwidth independently as your GPU fleet grows, while `readOnly: true` prevents any worker pod from corrupting shared weights. |
+| **Share 2 · `comfyui-media`** | **Azure Files SSD v2 (NFS 4.1)**<br/>**`ReadWriteMany` (RWX)** across all workers | `/mnt/media/input` (uploaded refs/masks), `/mnt/media/output` (rendered PNG/MP4), `/mnt/media/user` (shared workflow JSONs) | **Balanced IOPS + Capacity** (`6,000+ IOPS`, `250+ MiB/s`) | **Stateless load balancing & studio durability:** Any pod can accept `/upload/image`, a different GPU node can render `img2img`, and a third pod can immediately serve `/view` (`40 ms`). Isolating media on its own share keeps bursty model reads from starving user uploads/writes and enables separate backup/retention policies. |
+| **Tier 3 · Pod-Local `/tmp`** | **Pod-local `emptyDir` / Node NVMe**<br/>Private per-pod R/W (ephemeral) | `--temp-directory`, `--previews-directory`, and `--database-url sqlite:////tmp/comfyui-local/comfyui.db` | Local node NVMe (zero network hops) | **Zero NFS lock contention or preview churn:** Keeps high-frequency preview frames off shared storage and guarantees `N` replicas never contend on a shared SQLite `comfyui.db` file lock. |
+
+---
+
 ## Verified 2× NVIDIA A10 GPU Benchmarks (AKS `v1.35.10`, `westus2`)
 
 Measured on `2× Standard_NV36ads_A10_v5` (`NVIDIA A10-24Q`, 24 GB VRAM each, PyTorch `2.11.0+cu128`, upstream `Comfy-Org/ComfyUI`) running real `1024×1024` text-to-image and `img2img` renders with OS page caches explicitly dropped (`echo 3 > /proc/sys/vm/drop_caches`) before every cold test:
